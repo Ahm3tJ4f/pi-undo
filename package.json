@@ -1,7 +1,7 @@
 {
   "name": "@ahm3tj4f/pi-undo",
   "version": "0.5.0",
-  "description": "Undo/redo for pi, but this time it works. Per-message snapshots, ported from OpenCode's exact undo/redo philosophy.",
+  "description": "Undo and redo for pi. /undo reverts the files that the last message changed and removes the message from the conversation.",
   "license": "MIT",
   "type": "module",
   "keywords": [
@@ -9,8 +9,8 @@
     "pi",
     "undo",
     "redo",
-    "snapshots",
-    "opencode"
+    "rewind",
+    "checkpoint"
   ],
   "repository": {
     "type": "git",
@@ -20,7 +20,6 @@
     "access": "public"
   },
   "files": [
-    "index.ts",
     "src",
     "README.md",
     "CHANGELOG.md",
@@ -38,7 +37,7 @@
     "typecheck": "tsc --noEmit",
     "lint": "biome check .",
     "format": "biome check --write .",
-    "test": "node --test --import ./test/setup.ts test/*.test.ts",
+    "test": "node --test test/*.test.ts",
     "check": "npm run typecheck && npm run lint && npm test"
   },
   "peerDependencies": {
@@ -49,7 +48,7 @@
   },
   "devDependencies": {
     "@biomejs/biome": "2.5.15",
-    "@earendil-works/pi-coding-agent": "^1.0.4",
+    "@earendil-works/pi-coding-agent": "^1.7.0",
     "@types/node": "^22.0.0",
     "typescript": "^5.6.0"
   }
