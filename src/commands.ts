@@ -1,297 +1,260 @@
-import type { ExtensionAPI, ExtensionUIContext } from "@earendil-works/pi-coding-agent"
-import type { SkippedPath, SkipReason, SnapshotRepo } from "./git.ts"
-import { applyRestore, planRestore, RestoreError, type RestorePlan, rollback } from "./restore.ts"
-import type { CheckpointStore } from "./store.ts"
-import type { RepoProvider, TrackerContext, TurnTracker } from "./tracker.ts"
-import type { Checkpoint } from "./types.ts"
-import { errorMessage, formatNumstat, listInline, listLines, type NumstatRow } from "./util.ts"
+import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent"
+import { canonicalPath } from "./files.ts"
+import { logError } from "./log.ts"
+import { Mutex } from "./mutex.ts"
+import type { Recorder } from "./recorder.ts"
+import { applyRevert, planRevert, RevertError, type RevertPlan, revertChanges } from "./restore.ts"
+import { findRedoTarget, findUndoTarget, type UndoTarget } from "./session.ts"
+import type { Store } from "./store.ts"
+import { countFiles, describeRevert, shorten } from "./summary.ts"
+import { ANCHOR_ENTRY, type FileChange, UNDONE_ENTRY, type UndoneData } from "./types.ts"
 
-export interface CommandContext extends TrackerContext {
-  hasUI: boolean
-  ui: Pick<ExtensionUIContext, "notify" | "confirm" | "getEditorText" | "setEditorText">
-  abort(): void
-  waitForIdle(): Promise<void>
-  navigateTree(targetId: string, options?: { summarize?: boolean }): Promise<{ cancelled: boolean }>
-}
+const PROMPT_PREVIEW_LENGTH = 60
+const STATUS_KEY = "pi-undo"
+/** A wait for a scan that is shorter than this shows no status. */
+const SCAN_NOTICE_DELAY_MS = 700
 
-export interface CommandDeps {
-  store: CheckpointStore
-  tracker: TurnTracker
-  repoFor: RepoProvider
-  // True while a command navigates the session tree, so the tree listener
-  // can tell these navigations from the user's own.
-  navigation: { active: boolean }
-}
+/** Adds the commands `/undo`, `/redo` and `/diff` to pi. */
+export function registerCommands(pi: ExtensionAPI, store: Store, recorder: Recorder): void {
+  const commands = new Commands(pi, store, recorder)
+  // One command runs at a time: two reverts must not write the same files together.
+  const queue = new Mutex()
+  const handle = (name: string, command: (ctx: ExtensionCommandContext) => Promise<void>) => {
+    return (_args: string, ctx: ExtensionCommandContext) =>
+      queue
+        .run(() => command(ctx))
+        .catch((error: unknown) => {
+          logError(`/${name}`, error)
+          ctx.ui.notify(`/${name} failed: ${error instanceof Error ? error.message : String(error)}`, "error")
+        })
+  }
 
-type Direction = "undo" | "redo"
-
-const WORDS = {
-  undo: { name: "Undo", past: "Undid", state: "before" },
-  redo: { name: "Redo", past: "Redid", state: "after" },
-} as const
-
-const SKIP_REASONS: Record<SkipReason, string> = {
-  symlink: "below a symlinked directory",
-  excluded: "excluded by pi-undo.json",
-}
-
-export function registerCommands(pi: Pick<ExtensionAPI, "registerCommand">, deps: CommandDeps): void {
   pi.registerCommand("undo", {
-    description: "Undo the last message: roll back the conversation and the files it changed",
-    handler: (_args, ctx) => undo(deps, ctx),
+    description: "Undo the last message: revert its file changes and remove it from the conversation",
+    handler: handle("undo", (ctx) => commands.undo(ctx)),
   })
   pi.registerCommand("redo", {
-    description: "Redo the last undone message",
-    handler: (_args, ctx) => redo(deps, ctx),
+    description: "Bring back the message that /undo removed, with its file changes",
+    handler: handle("redo", (ctx) => commands.redo(ctx)),
   })
   pi.registerCommand("diff", {
-    description: "Show the file changes that /undo would roll back",
-    handler: (_args, ctx) => diff(deps, ctx),
+    description: "Show the files that /undo reverts",
+    handler: handle("diff", (ctx) => commands.showChanges(ctx)),
   })
 }
 
-export async function undo(deps: CommandDeps, ctx: CommandContext): Promise<void> {
-  await settle(deps, ctx)
-  const checkpoint = deps.store.latestOnBranch(ctx.sessionManager.getBranch())
-  if (!checkpoint) {
-    ctx.ui.notify("Nothing to undo", "info")
-    return
-  }
-  await revert(deps, ctx, checkpoint, "undo")
-}
+class Commands {
+  private readonly pi: ExtensionAPI
+  private readonly store: Store
+  private readonly recorder: Recorder
 
-export async function redo(deps: CommandDeps, ctx: CommandContext): Promise<void> {
-  await settle(deps, ctx)
-  const checkpoint = deps.store.peekReverted()
-  if (!checkpoint) {
-    ctx.ui.notify("Nothing to redo", "info")
-    return
+  constructor(pi: ExtensionAPI, store: Store, recorder: Recorder) {
+    this.pi = pi
+    this.store = store
+    this.recorder = recorder
   }
-  await revert(deps, ctx, checkpoint, "redo")
-}
 
-export async function diff(deps: CommandDeps, ctx: CommandContext): Promise<void> {
-  // A preview must not stop a running agent. It shows the last finished
-  // message instead.
-  const running = !ctx.isIdle()
-  if (!running) await deps.tracker.flush(ctx)
-  const checkpoint = deps.store.latestOnBranch(ctx.sessionManager.getBranch())
-  const header = running ? "The agent is running; this is the last finished message.\n\n" : ""
-  if (!checkpoint) {
-    ctx.ui.notify(`${header}Nothing to preview: no message has a checkpoint yet`, "info")
-    return
-  }
-  if (!checkpoint.snapshot) {
-    const text = checkpoint.unavailable
-      ? `The last message has no file snapshot: ${checkpoint.unavailable}`
-      : "The last message changed no files"
-    ctx.ui.notify(header + text, "info")
-    return
-  }
-  try {
-    const repo = deps.repoFor(ctx)
-    const { before, after, files } = checkpoint.snapshot
-    if (!(await repo.hasTrees([before, after]))) {
-      ctx.ui.notify(
-        `${header}The file snapshots of the last message are gone; /undo can roll back the conversation only`,
-        "info",
-      )
+  /** Reverts the files that the agent changed after the last user message, and removes the message from the conversation. */
+  async undo(ctx: ExtensionCommandContext): Promise<void> {
+    const stopsAgent = !ctx.isIdle()
+    let undo = await this.prepareUndo(ctx)
+    if (!undo) {
+      ctx.ui.notify("Nothing to undo", "info")
       return
     }
-    const rows = await repo.diffNumstat(before, after)
-    let text = `${header}Changes made by the last message (what /undo rolls back):\n\n${formatNumstat(rows)}`
-    if (!running) {
-      const plan = await planRestore(repo, files, after, before)
-      text += planDetails(plan)
+    if (undo.plan.steps.length > 0 && ctx.hasUI) {
+      const question = `Undo "${shorten(undo.target.prompt, PROMPT_PREVIEW_LENGTH)}"?`
+      if (!(await ctx.ui.confirm(question, undo.details))) {
+        if (stopsAgent) ctx.ui.notify("Nothing is undone. The agent is stopped.", "info")
+        return
+      }
+      // The files and the conversation can change while the question is open. The plan must be of this moment.
+      const confirmedEntryId = undo.target.userEntryId
+      undo = await this.prepareUndo(ctx)
+      if (undo?.target.userEntryId !== confirmedEntryId) {
+        ctx.ui.notify("The conversation changed in the meantime. Run /undo again.", "warning")
+        return
+      }
     }
-    ctx.ui.notify(text, "info")
-  } catch (error) {
-    ctx.ui.notify(`Preview failed: ${errorMessage(error)}`, "error")
+
+    const { target, plan, details } = undo
+    const leafId = this.holdPosition(ctx)
+    if (!leafId) return
+    const changes = await this.revertAndGoTo(ctx, plan, target.userEntryId, target.userEntryId)
+    if (!changes) return
+    this.pi.appendEntry(UNDONE_ENTRY, { v: 1, userEntryId: target.userEntryId, leafId, changes } satisfies UndoneData)
+
+    const remarks = plan.steps.length > 0 ? "" : details
+    ctx.ui.notify(describeUndo(target, changes.length) + (remarks ? `\n${remarks}` : ""), "info")
   }
-}
 
-// Stops a running agent and makes sure its run has a checkpoint.
-async function settle(deps: CommandDeps, ctx: CommandContext): Promise<void> {
-  if (!ctx.isIdle()) {
-    ctx.abort()
-    await ctx.waitForIdle()
-  }
-  await deps.tracker.flush(ctx)
-}
-
-interface Restored {
-  repo: SnapshotRepo
-  plan: RestorePlan
-}
-
-// Moves files and conversation together to the state before (undo) or after
-// (redo) the checkpoint's message. Files first: if the files cannot be
-// restored, the conversation stays where it is. If the conversation cannot
-// move, the files are rolled back.
-async function revert(
-  deps: CommandDeps,
-  ctx: CommandContext,
-  checkpoint: Checkpoint,
-  direction: Direction,
-): Promise<void> {
-  const words = WORDS[direction]
-  const notes: string[] = []
-  let restored: Restored | undefined
-  try {
-    const outcome = await restoreFiles(deps, ctx, checkpoint, direction, notes)
-    if (outcome === "cancelled") {
-      ctx.ui.notify(`${words.name} cancelled`, "info")
+  /** Makes the last undo not happen: the files get their state from before the undo, and the conversation comes back. */
+  async redo(ctx: ExtensionCommandContext): Promise<void> {
+    // The agent works only on a message that came after the last undo, and a new message ends redo.
+    let redo = ctx.isIdle() ? await this.prepareRedo(ctx) : undefined
+    if (!redo) {
+      ctx.ui.notify("Nothing to redo", "info")
       return
     }
-    restored = outcome
-  } catch (error) {
-    ctx.ui.notify(failureText(words.name, error), "error")
-    return
-  }
-
-  const navigationError = await navigate(deps, ctx, direction === "undo" ? checkpoint.entryId : checkpoint.finalLeafId)
-  if (navigationError !== undefined) {
-    const rolledBack = restored ? await rollback(restored.repo, restored.plan) : true
-    const reason =
-      navigationError === "cancelled" ? `${words.name} cancelled` : `${words.name} failed: ${navigationError}`
-    ctx.ui.notify(
-      rolledBack
-        ? reason
-        : `${reason}. The files could not be put back either; check: ${listInline(restored?.plan.paths ?? [])}`,
-      rolledBack && navigationError === "cancelled" ? "info" : "error",
-    )
-    return
-  }
-
-  if (direction === "undo") {
-    deps.store.pushReverted(checkpoint)
-    // pi fills an empty editor with the undone prompt on its own. This only
-    // covers modes where it does not, and never replaces a draft.
-    if (!ctx.ui.getEditorText().trim()) ctx.ui.setEditorText(checkpoint.prompt)
-    if (checkpoint.imageCount > 0) {
-      notes.push(`${checkpoint.imageCount} image attachment(s) of the prompt are not back in the editor.`)
+    const hasSurprise = redo.plan.skipped.length > 0 || redo.plan.steps.some((step) => step.changedLater)
+    if (hasSurprise && ctx.hasUI) {
+      const details = await this.describe(ctx, "redo", redo.plan)
+      if (!(await ctx.ui.confirm("Redo?", details))) return
+      const confirmedLeafId = redo.undone.leafId
+      redo = ctx.isIdle() ? await this.prepareRedo(ctx) : undefined
+      if (redo?.undone.leafId !== confirmedLeafId) {
+        ctx.ui.notify("The conversation changed in the meantime. Run /redo again.", "warning")
+        return
+      }
     }
-  } else {
-    deps.store.popReverted()
-    if (ctx.ui.getEditorText().trim() === checkpoint.prompt.trim()) ctx.ui.setEditorText("")
+
+    const changes = await this.revertAndGoTo(ctx, redo.plan, redo.undone.leafId, redo.undone.userEntryId)
+    if (!changes) return
+    // pi continues from the last entry of the session file after a restart. This entry keeps the position.
+    this.pi.appendEntry(ANCHOR_ENTRY, {})
+    const files = changes.length > 0 ? ` and restored ${countFiles(changes.length)}` : ""
+    ctx.ui.notify(`Brought the message back${files}.`, "info")
   }
 
-  const count = restored?.plan.paths.length ?? 0
-  ctx.ui.notify(`${words.past} message${count > 0 ? `, restored ${count} file(s)` : ""}`, "info")
-  if (notes.length > 0) ctx.ui.notify(notes.join("\n"), "warning")
-}
+  /** Shows what `/undo` reverts. It does not change anything and does not stop the agent. */
+  async showChanges(ctx: ExtensionCommandContext): Promise<void> {
+    await this.recorder.flush()
+    const target = findUndoTarget(ctx.sessionManager.getBranch())
+    if (!target) {
+      ctx.ui.notify("Nothing to undo", "info")
+      return
+    }
+    const plan = await planRevert(this.store, target.report.changes)
+    const details = await this.describe(ctx, "undo", plan, target)
+    const title = `Changes since "${shorten(target.prompt, PROMPT_PREVIEW_LENGTH)}":`
+    ctx.ui.notify(details ? `${title}\n${details}` : `${title} no files`, "info")
+  }
 
-// Restores the checkpoint's files, after the user confirms. Returns the
-// applied plan (undefined when no file had to change) or "cancelled".
-async function restoreFiles(
-  deps: CommandDeps,
-  ctx: CommandContext,
-  checkpoint: Checkpoint,
-  direction: Direction,
-  notes: string[],
-): Promise<Restored | undefined | "cancelled"> {
-  const words = WORDS[direction]
-  if (!checkpoint.snapshot) {
-    if (!checkpoint.unavailable) return undefined
-    const ok = await confirmConversationOnly(
-      ctx,
-      words.name,
-      `This message has no file snapshot: ${checkpoint.unavailable}.`,
+  /** Stops the agent, then plans the undo of the last user message. Returns `undefined` when there is no such message. */
+  private async prepareUndo(
+    ctx: ExtensionCommandContext,
+  ): Promise<{ target: UndoTarget; plan: RevertPlan; details: string } | undefined> {
+    if (!ctx.isIdle()) {
+      ctx.abort()
+      await ctx.waitForIdle()
+    }
+    await this.writeLastChanges(ctx)
+    const target = findUndoTarget(ctx.sessionManager.getBranch())
+    if (!target) return undefined
+    const plan = await planRevert(this.store, target.report.changes)
+    return { target, plan, details: await this.describe(ctx, "undo", plan, target) }
+  }
+
+  /** Plans the redo of the last undo. Returns `undefined` when there is no undo to take back. */
+  private async prepareRedo(
+    ctx: ExtensionCommandContext,
+  ): Promise<{ undone: UndoneData; plan: RevertPlan } | undefined> {
+    await this.writeLastChanges(ctx)
+    const undone = findRedoTarget(ctx.sessionManager.getBranch())
+    if (!undone || !ctx.sessionManager.getEntry(undone.leafId)) return undefined
+    return { undone, plan: await planRevert(this.store, undone.changes) }
+  }
+
+  /** Writes the changes that are not in the session yet. A scan can still run: the status line says so after a moment. */
+  private async writeLastChanges(ctx: ExtensionCommandContext): Promise<void> {
+    const notice = setTimeout(
+      () => ctx.ui.setStatus(STATUS_KEY, "pi-undo: waiting for a file scan"),
+      SCAN_NOTICE_DELAY_MS,
     )
-    if (!ok) return "cancelled"
-    notes.push("Files were not restored: the message has no file snapshot.")
+    try {
+      await this.recorder.flush(true)
+    } finally {
+      clearTimeout(notice)
+      ctx.ui.setStatus(STATUS_KEY, undefined)
+    }
+  }
+
+  private async describe(
+    ctx: ExtensionCommandContext,
+    direction: "undo" | "redo",
+    plan: RevertPlan,
+    target?: UndoTarget,
+  ): Promise<string> {
+    const notes = [...(target?.report.notes ?? [])]
+    if (target?.isLegacy) {
+      notes.push("An older version of pi-undo recorded this message. Its file changes cannot be reverted.")
+    }
+    return describeRevert(this.store, {
+      direction,
+      plan,
+      unsaved: target?.report.unsaved ?? [],
+      notes,
+      cwd: await canonicalPath(ctx.cwd),
+    })
+  }
+
+  /**
+   * Returns the entry that holds the current position of the conversation.
+   * pi cannot go back to a position that a user message holds: it goes to
+   * the entry before the message instead. An anchor entry takes the position then.
+   */
+  private holdPosition(ctx: ExtensionCommandContext): string | undefined {
+    const leaf = ctx.sessionManager.getLeafEntry()
+    const isMessageOfUser =
+      leaf?.type === "custom_message" || (leaf?.type === "message" && leaf.message.role === "user")
+    if (isMessageOfUser) this.pi.appendEntry(ANCHOR_ENTRY, {})
+    return ctx.sessionManager.getLeafId() ?? undefined
+  }
+
+  /**
+   * Reverts the files, then moves the conversation to the entry. When the
+   * move fails, the files are put back. Returns the file changes that it
+   * made, or `undefined` when it changed nothing.
+   *
+   * @param messageId The user message whose changes the revert takes back or brings back.
+   *   Directories that are older than the message stay when they become empty.
+   */
+  private async revertAndGoTo(
+    ctx: ExtensionCommandContext,
+    plan: RevertPlan,
+    entryId: string,
+    messageId: string,
+  ): Promise<FileChange[] | undefined> {
+    const keptDirectories = [await canonicalPath(ctx.cwd), ...this.recorder.treeDirectories]
+    const messageTime = Date.parse(ctx.sessionManager.getEntry(messageId)?.timestamp ?? "") || 0
+    let changes: FileChange[]
+    try {
+      changes = await applyRevert(this.store, plan, keptDirectories, messageTime)
+    } catch (error) {
+      if (!(error instanceof RevertError)) throw error
+      ctx.ui.notify(`The files could not be reverted. ${error.message} ${describeOutcome(error.damaged)}`, "error")
+      return undefined
+    }
+
+    const problem = await goTo(ctx, entryId)
+    if (problem === undefined) return changes
+    const damaged = await revertChanges(this.store, changes, keptDirectories, messageTime)
+    ctx.ui.notify(`The conversation could not move (${problem}). ${describeOutcome(damaged)}`, "error")
     return undefined
   }
-
-  const repo = deps.repoFor(ctx)
-  const { before, after, files } = checkpoint.snapshot
-  if (!(await repo.hasTrees([before, after]))) {
-    const ok = await confirmConversationOnly(
-      ctx,
-      words.name,
-      "The file snapshots of this message are gone: they were pruned, or the session moved to another directory.",
-    )
-    if (!ok) return "cancelled"
-    notes.push("Files were not restored: the snapshots are gone.")
-    return undefined
-  }
-
-  const [current, target] = direction === "undo" ? [after, before] : [before, after]
-  const plan = await planRestore(repo, files, current, target)
-  const rows = await repo.diffNumstat(before, after)
-  if (ctx.hasUI) {
-    if (!(await ctx.ui.confirm(`${words.name} message`, restoreDialog(direction, plan, rows)))) return "cancelled"
-  } else if (plan.manualEdits.length > 0) {
-    // Without a UI nobody can confirm that manual edits may be lost.
-    throw new Error(`files were changed after the message: ${listInline(plan.manualEdits)}`)
-  }
-
-  await applyRestore(repo, plan)
-  notes.push(...skippedNotes(plan.skipped))
-  return { repo, plan }
 }
 
-async function confirmConversationOnly(ctx: CommandContext, name: string, reason: string): Promise<boolean> {
-  if (!ctx.hasUI) return true
-  return ctx.ui.confirm(
-    `${name} message`,
-    `${reason}\n\n${name} the conversation only and leave the files as they are?`,
-  )
-}
-
-async function navigate(deps: CommandDeps, ctx: CommandContext, targetId: string): Promise<string | undefined> {
-  deps.navigation.active = true
+/** Moves the conversation to the entry. Returns the problem when the move did not happen. */
+async function goTo(ctx: ExtensionCommandContext, entryId: string): Promise<string | undefined> {
   try {
-    const result = await ctx.navigateTree(targetId, { summarize: false })
-    return result.cancelled ? "cancelled" : undefined
+    const result = await ctx.navigateTree(entryId, { summarize: false })
+    return result.cancelled ? "it was cancelled" : undefined
   } catch (error) {
-    return errorMessage(error)
-  } finally {
-    deps.navigation.active = false
+    return error instanceof Error ? error.message : String(error)
   }
 }
 
-function restoreDialog(direction: Direction, plan: RestorePlan, rows: readonly NumstatRow[]): string {
-  const { state } = WORDS[direction]
-  const intro =
-    plan.paths.length > 0
-      ? `Restore ${plan.paths.length} file(s) to their state ${state} this message?`
-      : `The files already match their state ${state} this message. Move the conversation only?`
-  return `${intro}\n\nChanges made by the message:\n${formatNumstat(rows)}${planDetails(plan)}`
+function describeUndo(target: UndoTarget, fileCount: number): string {
+  const files = fileCount > 0 ? ` and reverted ${countFiles(fileCount)}` : ""
+  const images =
+    target.imageCount > 0
+      ? ` ${target.imageCount === 1 ? "Its image is" : `Its ${target.imageCount} images are`} not back in the editor.`
+      : ""
+  return `Removed the last message${files}. /redo brings it back.${images}`
 }
 
-function planDetails(plan: RestorePlan): string {
-  let text = ""
-  if (plan.manualEdits.length > 0) {
-    text += `\n\nChanged after the message. These changes will be lost:\n${listLines(plan.manualEdits)}`
-  }
-  for (const [reason, paths] of groupSkipped(plan.skipped)) {
-    text += `\n\nNot restored, ${SKIP_REASONS[reason]}:\n${listLines(paths)}`
-  }
-  return text
-}
-
-function skippedNotes(skipped: readonly SkippedPath[]): string[] {
-  return [...groupSkipped(skipped)].map(
-    ([reason, paths]) => `${paths.length} file(s) not restored, ${SKIP_REASONS[reason]}: ${listInline(paths)}`,
-  )
-}
-
-function groupSkipped(skipped: readonly SkippedPath[]): Map<SkipReason, string[]> {
-  const groups = new Map<SkipReason, string[]>()
-  for (const { path, reason } of skipped) {
-    const paths = groups.get(reason)
-    if (paths) paths.push(path)
-    else groups.set(reason, [path])
-  }
-  return groups
-}
-
-function failureText(name: string, error: unknown): string {
-  if (error instanceof RestoreError) {
-    return error.rolledBack
-      ? `${name} failed, the files are unchanged: ${error.message}`
-      : `${name} failed, and putting the files back failed too (${error.message}). Check: ${listInline(error.paths)}`
-  }
-  return `${name} failed: ${errorMessage(error)}`
+/** Says what a failed undo or redo left behind. `damaged` are the files that could not be put back. */
+function describeOutcome(damaged: readonly string[]): string {
+  if (damaged.length === 0) return "Nothing changed."
+  return `The conversation did not change. These files could not be put back, check them: ${damaged.join(", ")}`
 }

@@ -1,65 +1,78 @@
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent"
-import { type CommandDeps, registerCommands } from "./commands.ts"
-import { loadPiUndoConfig } from "./config.ts"
-import { ShadowGit } from "./git.ts"
-import { CheckpointStore } from "./store.ts"
-import { type RepoProvider, TurnTracker } from "./tracker.ts"
-import { errorMessage } from "./util.ts"
+import path from "node:path"
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent"
+import { cleanupIfDue } from "./cleanup.ts"
+import { registerCommands } from "./commands.ts"
+import { BUILT_IN_EXCLUDES, dataDir, loadConfig } from "./config.ts"
+import { Inbox } from "./inbox.ts"
+import { logError } from "./log.ts"
+import { Recorder } from "./recorder.ts"
+import { RootFinder } from "./roots.ts"
+import { Store } from "./store.ts"
 
+/**
+ * pi-undo: `/undo` and `/redo` for the pi coding agent.
+ *
+ * While the agent works, a `Recorder` writes the files that it changes into
+ * the session. `/undo` reads these entries, reverts the files, and moves the
+ * conversation back to the point before the last user message.
+ */
 export default function piUndo(pi: ExtensionAPI): void {
-  const store = new CheckpointStore(pi)
-  let repo: ShadowGit | undefined
+  const config = loadConfig()
+  const excludes = [...BUILT_IN_EXCLUDES, ...config.exclude]
+  const store = new Store(dataDir(), excludes)
+  const recorder = new Recorder(pi, store, new RootFinder(excludes), new Inbox(path.join(store.dir, "inbox")))
 
-  // One shadow repo per working directory, reused across calls. Warnings go
-  // to the UI of the latest caller.
-  const repoFor: RepoProvider = (ctx) => {
-    const warn = (message: string) => ctx.ui.notify(message, "warning")
-    if (repo?.cwd === ctx.cwd) {
-      repo.setWarn(warn)
-      return repo
-    }
-    repo = new ShadowGit({ cwd: ctx.cwd, config: loadPiUndoConfig(), warn })
-    return repo
-  }
+  pi.on(
+    "session_start",
+    quietly("start", async (_event, ctx) => {
+      await recorder.start(ctx)
+      void cleanupIfDue(store, { retentionDays: config.retentionDays })
+    }),
+  )
+  pi.on(
+    "tool_call",
+    quietly("before a tool call", (event, ctx) => recorder.beforeTool(event, ctx)),
+  )
+  pi.on(
+    "tool_result",
+    quietly("after a tool call", (event) => recorder.afterTool(event)),
+  )
+  pi.on(
+    "turn_end",
+    quietly("end of a turn", () => recorder.endTurn()),
+  )
+  // pi can stop a run without the end event of its last turn. The end of the run closes that turn.
+  pi.on(
+    "agent_settled",
+    quietly("after a run", () => recorder.endTurn()),
+  )
+  // Subagents can change files while this session waits. What they report before the next message belongs to the last message.
+  pi.on(
+    "before_agent_start",
+    quietly("before a run", () => recorder.endTurn()),
+  )
+  pi.on(
+    "session_shutdown",
+    quietly("shutdown", () => recorder.stop()),
+  )
 
-  const tracker = new TurnTracker(store, repoFor)
-  const deps: CommandDeps = { store, tracker, repoFor, navigation: { active: false } }
+  registerCommands(pi, store, recorder)
+}
 
-  pi.on("session_start", async (_event, ctx) => {
-    tracker.reset()
-    store.load(ctx.sessionManager.getEntries())
-    const current = repoFor(ctx)
+/**
+ * Wraps an event handler so that it never throws. pi shows an error for a
+ * handler that throws, and it blocks the tool when the handler of
+ * `tool_call` throws. An error of pi-undo must do neither: it goes to the log.
+ */
+function quietly<E>(
+  task: string,
+  handler: (event: E, ctx: ExtensionContext) => Promise<void>,
+): (event: E, ctx: ExtensionContext) => Promise<void> {
+  return async (event, ctx) => {
     try {
-      await current.ensure()
+      await handler(event, ctx)
     } catch (error) {
-      ctx.ui.notify(`pi-undo: snapshot store unavailable: ${errorMessage(error)}`, "warning")
-      return
+      logError(task, error)
     }
-    // Daily maintenance. Not awaited: it must not delay the session.
-    current.gcIfDue().catch(() => {})
-  })
-
-  pi.on("session_shutdown", () => {
-    tracker.reset()
-    repo = undefined
-  })
-
-  pi.on("before_agent_start", async (event, ctx) => {
-    // A new prompt means the previous run is over, even if its
-    // agent_settled never arrived.
-    await tracker.flush(ctx)
-    tracker.notePrompt(event.prompt, event.images?.length ?? 0)
-  })
-
-  pi.on("agent_start", (_event, ctx) => tracker.start(ctx))
-
-  pi.on("agent_settled", (_event, ctx) => tracker.finish(ctx))
-
-  // A jump in the tree by the user (for example /tree) leaves the undone
-  // messages behind, so the redo stack no longer applies.
-  pi.on("session_tree", () => {
-    if (!deps.navigation.active) store.clearReverted()
-  })
-
-  registerCommands(pi, deps)
+  }
 }

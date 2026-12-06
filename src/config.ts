@@ -1,130 +1,90 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
+import { readFileSync } from "node:fs"
 import path from "node:path"
 import { getAgentDir } from "@earendil-works/pi-coding-agent"
 
-export interface PiUndoConfig {
-  excludeDirectories: string[]
-  maxFiles: number
-  // Snapshots older than this many days are pruned by the daily gc. Undo of
-  // an older message can still roll back the conversation, but not files.
+const MIB = 1024 * 1024
+
+/** Fixed limits. They keep pi-undo fast and its store small. */
+export const LIMITS = {
+  /** The largest file that pi-undo saves. */
+  maxFileBytes: 64 * MIB,
+  /** The largest file that a scan saves when it sees the file for the first time. Larger new files are build output or data. */
+  maxNewFileBytes: 2 * MIB,
+  /** The largest number of files that one scan saves. */
+  maxScanFiles: 10_000,
+  /** The largest total size that one scan saves. */
+  maxScanBytes: 256 * MIB,
+  /** The largest number of directory trees that one session scans. */
+  maxRoots: 8,
+} as const
+
+/**
+ * Paths that scans always skip, in gitignore syntax. They hold dependencies
+ * and caches that tools make again. A `.gitignore` in the project adds to this list.
+ */
+export const BUILT_IN_EXCLUDES: readonly string[] = [
+  "node_modules/",
+  "bower_components/",
+  ".venv/",
+  "venv/",
+  "__pycache__/",
+  "*.pyc",
+  ".pytest_cache/",
+  ".mypy_cache/",
+  ".ruff_cache/",
+  ".tox/",
+  ".gradle/",
+  ".next/",
+  ".nuxt/",
+  ".turbo/",
+  ".parcel-cache/",
+  ".cache/",
+  "Pods/",
+  "DerivedData/",
+  ".dart_tool/",
+  ".terraform/",
+  ".DS_Store",
+  "Thumbs.db",
+]
+
+export interface Config {
+  /** More gitignore patterns that scans skip. */
+  exclude: string[]
+  /** The number of days that pi-undo keeps saved file contents. */
   retentionDays: number
 }
 
-export const DEFAULT_MAX_FILES = 100_000
-export const DEFAULT_RETENTION_DAYS = 30
+export const DEFAULT_CONFIG: Config = { exclude: [], retentionDays: 30 }
 
-// Matched at any depth in every project. These are regenerated or app-owned,
-// never worth snapshotting: dependencies, build output, tool caches. Entries
-// are full gitignore glob patterns: plain names match at any depth, globs are
-// supported (for example "**/build-*" or "*.tmp"), and a trailing slash
-// means the pattern matches directories only, as in gitignore.
-export const DEFAULT_EXCLUDE_DIRECTORIES: string[] = [
-  "node_modules",
-  "Pods",
-  "vendor",
-  "dist",
-  "build",
-  "target",
-  ".next",
-  "coverage",
-  "__pycache__",
-  "*.pyc",
-  "*.pyo",
-  ".pytest_cache",
-  ".mypy_cache",
-  ".ruff_cache",
-  ".tox",
-  ".turbo",
-  ".parcel-cache",
-  ".vite",
-  ".venv",
-  "Library",
-  "AppData",
-  ".cache",
-  ".gradle",
-  ".android",
-  ".npm",
-  ".yarn",
-  ".rustup",
-  ".cargo",
-  ".nuget",
-  ".pods",
-  ".m2",
-  ".pnpm-store",
-  ".idea",
-  ".terraform",
-  ".svn",
-  ".hg",
-  ".local",
-  ".paseo",
-  ".opencode",
-  ".agent-browser",
-  ".dev-browser",
-  ".antigravity",
-  ".docker",
-  ".expo",
-  ".gem",
-  ".cocoapods",
-  ".nvm",
-  ".mozilla",
-  ".vscode",
-  "snap",
-  "flatpak",
-]
+/** The directory where pi keeps the session files of all projects, unless the user selects another one. */
+export function defaultSessionsDir(): string {
+  return path.join(getAgentDir(), "sessions")
+}
 
-export const DEFAULT_CONFIG: PiUndoConfig = {
-  excludeDirectories: DEFAULT_EXCLUDE_DIRECTORIES,
-  maxFiles: DEFAULT_MAX_FILES,
-  retentionDays: DEFAULT_RETENTION_DAYS,
+/** The directory for all pi-undo data. */
+export function dataDir(): string {
+  // git runs in the directory of each project, so the path must not depend on the current directory.
+  return path.resolve(process.env.PI_UNDO_DIR ?? path.join(getAgentDir(), "pi-undo"))
 }
 
 /**
- * Load the pi-undo.json config file: <agent dir>/pi-undo.json
- * (e.g. ~/.pi/agent/pi-undo.json).
- *
- * When the file does not exist it is created with the default values, so the
- * user can open it and add or remove entries. The values in the file are the
- * complete effective configuration: removing an entry from
- * excludeDirectories really un-excludes that directory.
- *
- * If a key is missing or invalid, the default for that key is used.
+ * Reads `pi-undo.json` from the pi agent directory. The file is optional.
+ * A key that is missing or not valid gets its default value. Keys of
+ * pi-undo before 1.0 (`excludeDirectories`, `maxFiles`) are ignored.
  */
-export function loadPiUndoConfig(globalPath?: string): PiUndoConfig {
-  const file = globalPath ?? path.join(getAgentDir(), "pi-undo.json")
-  if (!existsSync(file)) writeDefaults(file)
-  const config = readConfigFile(file)
-  return { ...DEFAULT_CONFIG, ...config }
-}
-
-function writeDefaults(file: string): void {
+export function loadConfig(file = path.join(getAgentDir(), "pi-undo.json")): Config {
+  let raw: unknown
   try {
-    mkdirSync(path.dirname(file), { recursive: true })
-    writeFileSync(file, `${JSON.stringify(DEFAULT_CONFIG, null, 2)}\n`)
+    raw = JSON.parse(readFileSync(file, "utf8"))
   } catch {
-    // Best effort: if the file cannot be created, the in-memory defaults are
-    // still used.
+    return DEFAULT_CONFIG
   }
-}
-
-function readConfigFile(file: string): Partial<PiUndoConfig> {
-  try {
-    const raw = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>
-    const config: Partial<PiUndoConfig> = {}
-    if (Array.isArray(raw.excludeDirectories)) {
-      config.excludeDirectories = raw.excludeDirectories.filter(
-        (value): value is string => typeof value === "string" && value.trim().length > 0,
-      )
-    }
-    const maxFiles = positiveNumber(raw.maxFiles)
-    if (maxFiles !== undefined) config.maxFiles = Math.floor(maxFiles)
-    const retentionDays = positiveNumber(raw.retentionDays)
-    if (retentionDays !== undefined) config.retentionDays = retentionDays
-    return config
-  } catch {
-    return {}
-  }
-}
-
-function positiveNumber(value: unknown): number | undefined {
-  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined
+  if (typeof raw !== "object" || raw === null) return DEFAULT_CONFIG
+  const { exclude: patterns, retentionDays: days } = raw as Record<string, unknown>
+  const exclude = Array.isArray(patterns)
+    ? patterns.filter((pattern): pattern is string => typeof pattern === "string" && pattern.trim() !== "")
+    : DEFAULT_CONFIG.exclude
+  const retentionDays =
+    typeof days === "number" && Number.isFinite(days) && days > 0 ? days : DEFAULT_CONFIG.retentionDays
+  return { exclude, retentionDays }
 }
