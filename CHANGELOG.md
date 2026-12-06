@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.0.0
+
+Version 1.0 is a rewrite. You do not need to change anything to upgrade.
+
+### Changed
+
+- pi-undo works in every directory, including your home directory. There it tracks the `write` and `edit` changes and the files that commands name.
+- A scan of a git project takes about 10 ms. Version 0.x needed 55 to 1500 ms for each message. In the home directory, 0.x needed about 1.4 s for each message. Version 1.0 does not scan there.
+- pi-undo shows no warnings while the agent works. Problems appear one time in the `/undo` and `/diff` text.
+- The storage is small. pi-undo does not copy files that your git repository already has.
+- `/undo` asks you only when files change.
+- The `/undo` of the parent session reverts the changes of subagents.
+- A shell command that names a gitignored file, such as `echo x > .env`, can now be undone.
+- Each message that you send is one undo step. This includes a message that you send while the agent works.
+- The config file has two keys: `exclude` and `retentionDays`. The keys `excludeDirectories` and `maxFiles` do not work any more.
+- For a session that version 0.x recorded, `/undo` removes the message but cannot revert its files. It says so. pi-undo removes the old directory `~/.pi/agent/pi-undo/snapshots` 30 days after its last use.
+
 ## 0.5.0
 
 This release fixes `/undo` that rolled back the conversation but not the files.
